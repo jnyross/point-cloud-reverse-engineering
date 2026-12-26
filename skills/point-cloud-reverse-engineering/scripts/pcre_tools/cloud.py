@@ -19,7 +19,7 @@ from bisect import bisect_right
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import Any, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Tuple
 
 from .contract import canonical_json_sha256, load_json_strict
 
@@ -30,6 +30,8 @@ STDLIB_MAX_PAIR_EVALUATIONS = 10_000_000
 MAX_SAMPLE_POINTS = 100_000
 MAX_PLY_VERTEX_COUNT = 2**53 - 1
 MAX_MASK_DEFINITIONS = 1024
+_MIN_INDEX_BOXES = 32
+_INDEX_AFTER_POINTS = 32
 MAX_SEED = 2**32 - 1
 MAX_CLOUD_LINE_CHARS = 1024 * 1024
 MAX_PLY_HEADER_LINES = 10_000
@@ -590,6 +592,61 @@ def mask_accepts(mask: Optional[CompiledMask], point: Point) -> bool:
     return included and not excluded
 
 
+def _box_mask_filter(mask: CompiledMask) -> Optional[Callable[[Point], bool]]:
+    """Build a scan-local lookup for finite points from the source parser."""
+    # Callers can construct CompiledMask directly. Only index immutable, validated
+    # boxes, and preserve the original evaluation order for any sphere.
+    if type(mask) is not CompiledMask or type(mask.include) is not tuple or type(mask.exclude) is not tuple:
+        return None
+    if not _MIN_INDEX_BOXES <= len(mask.include) + len(mask.exclude) <= MAX_MASK_DEFINITIONS:
+        return None
+    boxes = mask.include + mask.exclude
+    for box in boxes:
+        if (
+            type(box) is not CompiledMaskDefinition or type(box.kind) is not str or box.kind != "aabb"
+            or type(box.values) is not tuple or len(box.values) != 6
+            or not all(type(v) is float and math.isfinite(v) for v in box.values)
+            or any(box.values[i] > box.values[i + 3] for i in range(3))
+        ):
+            return None
+
+    # Each bit tracks one box. At a shared coordinate process starts (False),
+    # then query, then process ends (True), including both faces of flat boxes.
+    def build_axis(axis: int) -> Tuple[List[Tuple[float, bool]], List[int]]:
+        events: Dict[Tuple[float, bool], int] = {}
+        for index, box in enumerate(boxes):
+            for key in ((box.values[axis], False), (box.values[axis + 3], True)):
+                events[key] = events.get(key, 0) | (1 << index)
+        keys = sorted(events)
+        active = [0]
+        for key in keys:
+            active.append(active[-1] ^ events[key])
+        return keys, active
+
+    # A hit on an exclusion is decisive, as is an inclusion when there are
+    # no exclusions. Avoid even building the index if that first box suffices.
+    x0, y0, z0, x1, y1, z1 = (mask.exclude or mask.include)[0].values
+    axes = None
+    include_bits = (1 << len(mask.include)) - 1
+
+    def accepts(point: Point) -> bool:
+        nonlocal axes
+        x, y, z = point
+        if x0 <= x <= x1 and y0 <= y <= y1 and z0 <= z <= z1:
+            return not mask.exclude
+        if axes is None:
+            axes = [build_axis(axis) for axis in range(3)]
+        hits = -1
+        for value, (keys, active) in zip(point, axes):
+            hits &= active[bisect_right(keys, (value, False))]
+            if not hits:
+                return not mask.include
+        # A nonempty match is eligible only if all matching boxes are inclusions.
+        return (hits & include_bits) == hits
+
+    return accepts
+
+
 def scan_and_sample(
     path: Path,
     count: int,
@@ -617,9 +674,13 @@ def scan_and_sample(
         all_points = CloudAccumulator()
         eligible = CloudAccumulator()
         sampler = RankedSampler(count, seed, role)
+        box_filter = None
         for index, point in enumerate(_iter_points_fd(descriptor, detected_format, skip_lines)):
             all_points.add(point)
-            if mask_accepts(compiled_mask, point):
+            if index == _INDEX_AFTER_POINTS and compiled_mask is not None:
+                box_filter = _box_mask_filter(compiled_mask)
+            accepted = box_filter(point) if box_filter is not None else mask_accepts(compiled_mask, point)
+            if accepted:
                 eligible.add(point)
                 sampler.add(point, index)
         _verify_pinned_source(path, descriptor, identity, source_stamp)

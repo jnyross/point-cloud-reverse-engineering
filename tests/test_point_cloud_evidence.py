@@ -134,6 +134,81 @@ class PointCloudEvidenceTests(unittest.TestCase):
         self.assertEqual(report["observed_coverage_percent"], 50)
         self.assertTrue(all(point[0] == 0 for point in points))
 
+    def test_box_scan_matches_linear_mask_at_ties_and_thresholds(self) -> None:
+        cube = {"type": "aabb", "min": [0, 0, 0], "max": [1, 1, 1]}
+        corner = {"type": "aabb", "min": [1, 1, 1], "max": [1, 1, 1]}
+        other = {"type": "aabb", "min": [1, 1, 1], "max": [2, 2, 2]}
+        distant = {"type": "aabb", "min": [3, 3, 3], "max": [4, 4, 4]}
+        points = CUBE * 5 + [(2.0, 2.0, 2.0), (3.0, 3.0, 3.0), (0.0, 2.0, 0.0)]
+        for axis in range(3):
+            for value in (-5e-324, -0.0, 5e-324, math.nextafter(1.0, 0.0), 1.0, math.nextafter(1.0, 2.0)):
+                point = [0.5, 0.5, 0.5]
+                point[axis] = value
+                points.append(tuple(point))
+        self.cloud.write_text("".join("%r %r %r\n" % p for p in points), encoding="ascii")
+        threshold = cloud_tools._MIN_INDEX_BOXES
+        for size in (threshold - 1, threshold, threshold + 1, MAX_MASK_DEFINITIONS):
+            boxes = [cube] * (size - 3) + [other, distant, corner]
+            for split in (0, size - 2, size - 1, size):
+                with self.subTest(size=size, split=split):
+                    mask = cloud_tools.compile_mask({"frame": "source", "include": boxes[:split], "exclude": boxes[split:]})
+                    eligible = [p for p in points if cloud_tools.mask_accepts(mask, p)]
+                    with mock.patch.object(cloud_tools, "mask_accepts", wraps=cloud_tools.mask_accepts) as scalar:
+                        report, sample = scan_and_sample(
+                            self.cloud, len(eligible), 17, "measurement", mask=mask, frame="source",
+                        )
+                    self.assertEqual(scalar.call_count, len(points) if size < threshold else cloud_tools._INDEX_AFTER_POINTS)
+                    self.assertEqual(sample, eligible)
+                    self.assertEqual(report["eligible_point_count"], len(eligible))
+                    self.assertEqual(report["sample"]["parameters"]["mask_sha256"], mask.sha256)
+                    with mock.patch.object(cloud_tools, "_box_mask_filter", return_value=None):
+                        linear = scan_and_sample(self.cloud, 3, 17, "measurement", mask=mask, frame="source")
+                    self.assertEqual(scan_and_sample(self.cloud, 3, 17, "measurement", mask=mask, frame="source"), linear)
+
+    def test_box_filter_skips_tiny_sources_and_unvalidated_geometry(self) -> None:
+        box = {"type": "aabb", "min": [0, 0, 0], "max": [1, 1, 1]}
+        size = cloud_tools._MIN_INDEX_BOXES
+        mask = cloud_tools.compile_mask({"frame": "source", "include": [box] * size})
+        with mock.patch.object(cloud_tools, "_box_mask_filter") as build:
+            scan_and_sample(self.cloud, 8, 0, "measurement", mask=mask, frame="source")
+            build.assert_not_called()
+        oversized = cloud_tools.CompiledMask("source", mask.include * (MAX_MASK_DEFINITIONS // size + 1), (), mask.sha256)
+        self.assertIsNone(cloud_tools._box_mask_filter(oversized))
+
+        count = cloud_tools._INDEX_AFTER_POINTS + 1
+        self.cloud.write_text("0.5 0.5 0.5\n" * count, encoding="ascii")
+        for group in ("include", "exclude"):
+            mask = cloud_tools.compile_mask({"frame": "source", group: [box] * size})
+            for axis in range(3):
+                point = [0.5, 0.5, 0.5]
+                point[axis] = math.nan
+                self.assertEqual(cloud_tools.mask_accepts(mask, tuple(point)), group == "exclude")
+            for endpoint in (0, 3):
+                values = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0]
+                values[endpoint] = math.nan
+                boxes = (cloud_tools.CompiledMaskDefinition("aabb", tuple(values)),) * size
+                bad = cloud_tools.CompiledMask(
+                    "source", boxes if group == "include" else (), boxes if group == "exclude" else (), mask.sha256,
+                )
+                with self.subTest(group=group, endpoint=endpoint):
+                    self.assertIsNone(cloud_tools._box_mask_filter(bad))
+                    if group == "include":
+                        with self.assertRaisesRegex(CloudFormatError, "zero eligible"):
+                            scan_and_sample(self.cloud, 1, 0, "measurement", mask=bad, frame="source")
+                    else:
+                        report, _ = scan_and_sample(self.cloud, 1, 0, "measurement", mask=bad, frame="source")
+                        self.assertEqual(report["eligible_point_count"], count)
+
+    def test_mixed_masks_keep_sphere_overflow_even_after_a_missed_include(self) -> None:
+        self.cloud.write_text("0 0 0\n" * 40 + "1e308 0 0\n", encoding="ascii")
+        box = {"type": "aabb", "min": [0, 0, 0], "max": [1, 1, 1]}
+        sphere = {"type": "sphere", "center": [-1e308, 0, 0], "radius": 1}
+        for group in ("include", "exclude"):
+            mask = {"frame": "source", "include": [box] * cloud_tools._MIN_INDEX_BOXES, "exclude": []}
+            mask[group].append(sphere)
+            with self.subTest(group=group), self.assertRaisesRegex(OverflowError, "sphere mask distance"):
+                scan_and_sample(self.cloud, 4, 17, "measurement", mask=mask, frame="source")
+
     def test_nontrivial_determinant_and_transformed_bounds(self) -> None:
         matrix = [
             0, -2, 0, 10,
@@ -381,6 +456,26 @@ class PointCloudEvidenceTests(unittest.TestCase):
         with mock.patch.object(cloud_tools, "_iter_points_fd", side_effect=mutating_iter):
             with self.assertRaisesRegex(CloudFormatError, "source content changed"):
                 scan_and_sample(self.cloud, 4, 0, "measurement")
+
+    def test_indexed_scan_rechecks_source_digest_when_size_and_time_match(self) -> None:
+        box = {"type": "aabb", "min": [0, 0, 0], "max": [1, 1, 1]}
+        miss = {"type": "aabb", "min": [2, 2, 2], "max": [3, 3, 3]}
+        mask = {"frame": "source", "include": [miss] + [box] * cloud_tools._MIN_INDEX_BOXES}
+        count = cloud_tools._INDEX_AFTER_POINTS + 2
+        self.cloud.write_bytes(b"0 0 0\n" * count)
+        stamp = self.cloud.stat()
+        original_iter = cloud_tools._iter_points_fd
+
+        def mutate_after_index(descriptor, *args):
+            for index, point in enumerate(original_iter(descriptor, *args)):
+                if index == count - 1:
+                    self.cloud.write_bytes(b"1 0 0\n" * count)
+                    os.utime(self.cloud, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+                yield point
+
+        with mock.patch.object(cloud_tools, "_iter_points_fd", mutate_after_index):
+            with self.assertRaisesRegex(CloudFormatError, "source content changed"):
+                scan_and_sample(self.cloud, 4, 0, "measurement", mask=mask, frame="source")
 
     @unittest.skipUnless(hasattr(os, "mkfifo"), "FIFO requires POSIX")
     def test_path_swap_to_fifo_after_open_uses_pinned_source_and_fails_without_hanging(self) -> None:
